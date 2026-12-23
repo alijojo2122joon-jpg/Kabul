@@ -1,0 +1,24 @@
+import {DatabaseSync} from 'node:sqlite';
+import {readFile} from 'node:fs/promises';
+import assert from 'node:assert/strict';
+import worker from '../worker/index.js';
+const db=new DatabaseSync(':memory:');
+db.exec((await readFile('drizzle/0000_reports.sql','utf8')).replaceAll('--> statement-breakpoint',''));
+const items=new Map();
+const env={ADMIN_EMAIL:'admin@example.test',DB:{prepare(sql){return {async all(){return {results:db.prepare(sql).all()}},bind(...args){let s=db.prepare(sql);return {async first(){return s.get(...args)},async all(){return {results:s.all(...args)}},async run(){return s.run(...args)}}}}}},BUCKET:{async put(k,v){items.set(k,await new Response(v).arrayBuffer())},async delete(k){items.delete(k)},async get(k){return items.has(k)?{body:items.get(k)}:null}}};
+function request(path,{role='owner',method='GET',body,origin='https://test.local',contentType}={}){const headers={Origin:origin};if(role){headers['oai-authenticated-user-id']=role;headers['oai-authenticated-user-email']=role+'@example.test';}if(contentType)headers['Content-Type']=contentType;return worker.fetch(new Request('https://test.local'+path,{method,headers,body}),env)}
+assert.equal((await request('/')).status,200);
+assert.equal((await request('/api/reports',{role:null})).status,401);
+assert.equal((await request('/api/admin/reports')).status,403);
+const form=()=>{let f=new FormData();for(let [k,v] of Object.entries({category:'litter',address:'District test public street',description:'Synthetic test description',consent:'yes'}))f.set(k,v);f.set('photo',new Blob([new Uint8Array([255,216,255,0,1,2,3,4,5,6,7,8,9,10,11,12])],{type:'image/jpeg'}),'fixture.jpg');return f};
+assert.equal((await request('/api/reports',{method:'POST',body:form(),origin:'https://evil.local'})).status,403);
+const bad=form();bad.set('photo',new Blob(['not a valid image!']),'bad.jpg');assert.equal((await request('/api/reports',{method:'POST',body:bad})).status,400);
+let post=await request('/api/reports',{method:'POST',body:form()});assert.equal(post.status,201);
+let {id}=await post.json();assert.equal(items.size,1);
+assert.equal((await request('/api/reports/'+id,{role:'other'})).status,404);
+assert.equal((await request('/api/admin/reports/'+id+'/photo')).status,403);
+assert.equal((await request('/api/admin/reports/'+id+'/photo',{role:'admin'})).status,200);
+assert.equal((await request('/api/admin/reports/'+id,{role:'admin',method:'PATCH',body:JSON.stringify({status:'reviewing',note:'Pilot review'}),contentType:'application/json'})).status,200);
+let {reports}=await (await request('/api/reports')).json();assert.equal(reports[0].status,'reviewing');assert.equal(reports[0].note,'Pilot review');assert.equal(reports[0].latitude,null);
+assert.equal((await request('/api/admin/reports',{role:'admin'})).status,200);
+console.log('PASS: page, sign-in, admin, CSRF, invalid photo, report/SQLite record + object storage, ownership, private photo, admin status, tracking; synthetic isolated fixtures only.');
