@@ -1,5 +1,8 @@
 import {DatabaseSync} from 'node:sqlite';
-import {readFile} from 'node:fs/promises';
+import {readFile,mkdtemp,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {execFileSync} from 'node:child_process';
 import assert from 'node:assert/strict';
 import worker from '../worker/index.js';
 const db=new DatabaseSync(':memory:');
@@ -7,16 +10,20 @@ db.exec((await readFile('drizzle/0000_reports.sql','utf8')).replaceAll('--> stat
 const legacyId='0123456789abcdef0123456789abcdef';
 db.prepare('INSERT INTO reports(id,owner_id,category,address,description,photo_key,photo_type,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)').run(legacyId,'owner','litter','Old public street','Old report description','reports/legacy','image/jpeg','2026-12-01','2026-12-01');
 db.exec((await readFile('drizzle/0001_voice_location.sql','utf8')).replaceAll('--> statement-breakpoint',''));
+db.prepare('UPDATE reports SET latitude=?,longitude=?,accuracy=?,audio_key=?,audio_type=?,audio_duration=? WHERE id=?').run(34.5,69.1,10,'voice/legacy','audio/wav',1,legacyId);
+db.exec((await readFile('drizzle/0002_short_video.sql','utf8')).replaceAll('--> statement-breakpoint',''));
 const items=new Map();
 const env={ADMIN_EMAIL:'admin@example.test',DB:{prepare(sql){return {async all(){return {results:db.prepare(sql).all()}},bind(...args){let s=db.prepare(sql);return {async first(){return s.get(...args)},async all(){return {results:s.all(...args)}},async run(){return s.run(...args)}}}}}},BUCKET:{async put(k,v){items.set(k,await new Response(v).arrayBuffer())},async delete(k){items.delete(k)},async get(k){return items.has(k)?{body:items.get(k)}:null}}};
 function request(path,{role='owner',method='GET',body,origin='https://test.local',contentType,range}={}){const headers={Origin:origin};if(role){headers['oai-authenticated-user-id']=role;headers['oai-authenticated-user-email']=role+'@example.test';}if(contentType)headers['Content-Type']=contentType;if(range)headers.Range=range;return worker.fetch(new Request('https://test.local'+path,{method,headers,body}),env)}
 const index=await request('/');assert.equal(index.status,200);assert.match(index.headers.get('Permissions-Policy'),/microphone=\(self\)/);const html=await index.text();assert.ok(!html.includes('name="address"')&&!html.includes('<textarea id="description"'));new Function(html.match(/<script>([\s\S]*?)<\/script>/)[1]);
 assert.equal((await request('/api/reports',{role:null})).status,401);assert.equal((await request('/api/admin/reports')).status,403);
-const legacy=await (await request('/api/reports/'+legacyId)).json();assert.equal(legacy.address,'Old public street');assert.equal(legacy.has_audio,0);
+const legacy=await (await request('/api/reports/'+legacyId)).json();assert.equal(legacy.address,'Old public street');assert.equal(legacy.has_audio,1);assert.equal(legacy.has_photo,1);assert.equal(legacy.has_video,0);assert.equal(legacy.latitude,34.5);
 const wave=Buffer.alloc(8044);wave.write('RIFF',0);wave.writeUInt32LE(8036,4);wave.write('WAVEfmt ',8);wave.writeUInt32LE(16,16);wave.writeUInt16LE(1,20);wave.writeUInt16LE(1,22);wave.writeUInt32LE(8000,24);wave.writeUInt32LE(8000,28);wave.writeUInt16LE(1,32);wave.writeUInt16LE(8,34);wave.write('data',36);wave.writeUInt32LE(8000,40);wave.fill(128,44);
-const form=()=>{let f=new FormData();for(let [k,v] of Object.entries({category:'other',consent:'yes',gpsConsent:'yes',lat:'34.5',lng:'69.1',accuracy:'15',duration:'1'}))f.set(k,v);f.set('photo',new Blob([new Uint8Array([255,216,255,0,1,2,3,4,5,6,7,8,9,10,11,12])],{type:'image/jpeg'}),'fixture.jpg');f.set('audio',new Blob([wave],{type:'audio/wav'}),'fixture.wav');return f};
+const scratch=await mkdtemp(join(tmpdir(),'kc-video-test-'));const file=(n)=>join(scratch,n);let video,webm,longVideo;
+try{for(const [name,seconds,codec] of [['short.mp4',2,'libx264'],['short.webm',2,'libvpx'],['long.mp4',12,'libx264']])execFileSync('ffmpeg',['-hide_banner','-loglevel','error','-y','-f','lavfi','-i','color=c=green:s=160x120:r=12','-t',String(seconds),'-an','-c:v',codec,file(name)]);video=await readFile(file('short.mp4'));webm=await readFile(file('short.webm'));longVideo=await readFile(file('long.mp4'));}finally{await rm(scratch,{recursive:true,force:true})}
+const form=()=>{let f=new FormData();for(let [k,v] of Object.entries({category:'other',consent:'yes',gpsConsent:'yes',lat:'34.5',lng:'69.1',accuracy:'15',duration:'1',videoDuration:'2'}))f.set(k,v);f.set('video',new Blob([video],{type:'video/mp4'}),'fixture.mp4');f.set('audio',new Blob([wave],{type:'audio/wav'}),'fixture.wav');return f};
 assert.equal((await request('/api/reports',{method:'POST',body:form(),origin:'https://evil.local'})).status,403);
-for(const [key,value] of [['photo',new Blob(['invalid photo file'])],['audio',new Blob(['invalid audio content this is not audio data'],{type:'audio/wav'})],['gpsConsent','no'],['lat','99'],['accuracy','99999'],['duration','90'],['consent','no']]){let bad=form();bad.set(key,value);assert.equal((await request('/api/reports',{method:'POST',body:bad})).status,400,key);}
+for(const [key,value] of [['video',new Blob(['invalid video file'])],['video',new Blob([longVideo],{type:'video/mp4'})],['videoDuration','12'],['audio',new Blob(['invalid audio content this is not audio data'],{type:'audio/wav'})],['gpsConsent','no'],['lat','99'],['accuracy','99999'],['duration','90'],['consent','no']]){let bad=form();bad.set(key,value);assert.equal((await request('/api/reports',{method:'POST',body:bad})).status,400,key);}
 let post=await request('/api/reports',{method:'POST',body:form()});assert.equal(post.status,201);let {id}=await post.json();assert.equal(items.size,2);
 assert.equal((await request('/api/reports/'+id,{role:'other'})).status,404);
 assert.equal((await request('/api/reports/'+id+'/audio',{role:'other'})).status,404);
@@ -25,9 +32,14 @@ let voice=await request('/api/reports/'+id+'/audio');assert.equal(voice.status,2
 let range=await request('/api/reports/'+id+'/audio',{range:'bytes=0-15'});assert.equal(range.status,206);assert.equal((await range.arrayBuffer()).byteLength,16);
 assert.equal((await request('/api/admin/reports/'+id+'/photo')).status,403);
 assert.equal((await request('/api/admin/reports/'+id+'/audio')).status,403);
-assert.equal((await request('/api/admin/reports/'+id+'/photo',{role:'admin'})).status,200);
+assert.equal((await request('/api/admin/reports/'+id+'/photo',{role:'admin'})).status,404);
+assert.equal((await request('/api/admin/reports/'+id+'/video')).status,403);
+assert.equal((await request('/api/reports/'+id+'/video',{role:'other'})).status,404);
+let vr=await request('/api/admin/reports/'+id+'/video',{role:'admin',range:'bytes=0-31'});assert.equal(vr.status,206);assert.equal(vr.headers.get('Content-Type'),'video/mp4');assert.deepEqual(Buffer.from(await vr.arrayBuffer()),video.subarray(0,32));
+let ownerVideo=await request('/api/reports/'+id+'/video');assert.equal(ownerVideo.status,200);assert.deepEqual(Buffer.from(await ownerVideo.arrayBuffer()),video);
 assert.equal((await request('/api/admin/reports/'+id+'/audio',{role:'admin'})).status,200);
 assert.equal((await request('/api/admin/reports/'+id,{role:'admin',method:'PATCH',body:JSON.stringify({status:'reviewing',category:'litter',note:'Pilot review'}),contentType:'application/json'})).status,200);
-let {reports}=await (await request('/api/reports')).json();let row=reports.find(x=>x.id===id);assert.equal(row.status,'reviewing');assert.equal(row.category,'litter');assert.equal(row.note,'Pilot review');assert.equal(row.latitude,34.5);assert.equal(row.longitude,69.1);assert.equal(row.accuracy,15);assert.equal(row.has_audio,1);assert.equal(row.address,'');assert.equal(row.description,'');assert.equal(row.audio_key,undefined);
+let {reports}=await (await request('/api/reports')).json();let row=reports.find(x=>x.id===id);assert.equal(row.status,'reviewing');assert.equal(row.category,'litter');assert.equal(row.note,'Pilot review');assert.equal(row.latitude,34.5);assert.equal(row.longitude,69.1);assert.equal(row.accuracy,15);assert.equal(row.has_audio,1);assert.equal(row.has_video,1);assert.equal(row.has_photo,0);assert.equal(row.address,'');assert.equal(row.description,'');assert.equal(row.audio_key,undefined);
 assert.equal((await request('/api/admin/reports',{role:'admin'})).status,200);
-console.log('PASS: additive migration preserves old reports; no text/address required; GPS + voice + photo + consent persisted; invalid/denied GPS, oversized duration, invalid photo/audio, CSRF, cross-owner isolation, admin-only photo and voice, private owner playback with HTTP Range, category/status update. Synthetic fixtures only.');
+const wf=form();wf.set('video',new Blob([webm],{type:'video/webm'}),'fixture.webm');assert.equal((await request('/api/reports',{method:'POST',body:wf})).status,201);
+console.log('PASS: MP4 and WebM short video fixtures, invalid and 12-second video rejected, private video range playback; additive migration preserves old reports; no text/address required; GPS + voice + video + consent persisted; invalid/denied GPS, oversized duration, invalid video/audio, CSRF, cross-owner isolation, admin-only photo and voice, private owner playback with HTTP Range, category/status update. Synthetic fixtures only.');
